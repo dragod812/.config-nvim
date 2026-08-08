@@ -11,6 +11,258 @@ if not vim.uv.fs_stat(lazypath) then
 end
 vim.opt.rtp:prepend(lazypath)
 
+local function open_diagram_viewer()
+	Snacks.image.doc.at_cursor(function(src)
+		if not src then
+			vim.notify("Place the cursor inside an image or Mermaid block", vim.log.levels.WARN)
+			return
+		end
+
+		local cache = vim.fn.stdpath("cache") .. "/mermaid-viewer"
+		vim.fn.mkdir(cache, "p")
+		local theme = vim.o.background == "light" and "neutral" or "dark"
+		local content = table.concat(vim.fn.readfile(src), "\n")
+		local digest = vim.fn.sha256(content .. theme .. "mermaid-viewer-v1"):sub(1, 16)
+		local master_png = ("%s/%s.png"):format(cache, digest)
+		local master_svg = ("%s/%s.svg"):format(cache, digest)
+
+		vim.cmd.tabnew()
+		local buf = vim.api.nvim_get_current_buf()
+		vim.api.nvim_buf_set_name(buf, ("mermaid://diagram/%d"):format(buf))
+		vim.bo[buf].buftype = "nofile"
+		vim.bo[buf].bufhidden = "wipe"
+		vim.bo[buf].swapfile = false
+		vim.bo[buf].filetype = "image"
+		vim.bo[buf].modifiable = false
+
+		local state = {
+			zoom = 1.0,
+			pan_x = 0,
+			pan_y = 0,
+			generation = 0,
+			outputs = {},
+		}
+
+		local function window()
+			return vim.fn.bufwinid(buf)
+		end
+
+		local function valid()
+			return vim.api.nvim_buf_is_valid(buf) and window() ~= -1
+		end
+
+		local function set_message(message)
+			if not vim.api.nvim_buf_is_valid(buf) then
+				return
+			end
+			vim.bo[buf].modifiable = true
+			vim.api.nvim_buf_set_lines(buf, 0, -1, false, { message })
+			vim.bo[buf].modifiable = false
+		end
+
+		local function set_winbar(status)
+			local win = window()
+			if win ~= -1 then
+				local zoom = math.floor(state.zoom * 100 + 0.5)
+				vim.wo[win].winbar = (" Mermaid  %d%%%%  |  +/- zoom  |  hjkl/arrows pan  |  0 fit  |  o vector  |  q close%s ")
+					:format(zoom, status and ("  |  " .. status) or "")
+			end
+		end
+
+		local function render()
+			if not valid() or vim.fn.filereadable(master_png) ~= 1 then
+				return
+			end
+
+			local win = window()
+			local cells_w = vim.api.nvim_win_get_width(win)
+			local cells_h = vim.api.nvim_win_get_height(win)
+			local terminal = Snacks.image.terminal.size()
+			local canvas_w = math.max(1, math.floor(cells_w * terminal.cell_width))
+			local canvas_h = math.max(1, math.floor(cells_h * terminal.cell_height))
+			local source = Snacks.image.util.dim(master_png)
+			local fit = math.min(canvas_w / source.width, canvas_h / source.height)
+			local display_w = math.max(1, math.floor(source.width * fit * state.zoom + 0.5))
+			local display_h = math.max(1, math.floor(source.height * fit * state.zoom + 0.5))
+
+			local max_x = math.max(0, (display_w - canvas_w) / 2)
+			local max_y = math.max(0, (display_h - canvas_h) / 2)
+			state.pan_x = math.max(-max_x, math.min(max_x, state.pan_x))
+			state.pan_y = math.max(-max_y, math.min(max_y, state.pan_y))
+			state.canvas_w = canvas_w
+			state.canvas_h = canvas_h
+			state.generation = state.generation + 1
+
+			local generation = state.generation
+			local output = ("%s/%s-%d-%d.png"):format(cache, digest, buf, generation)
+			state.outputs[#state.outputs + 1] = output
+			local x = math.floor((canvas_w - display_w) / 2 + state.pan_x)
+			local y = math.floor((canvas_h - display_h) / 2 + state.pan_y)
+			set_winbar("rendering")
+
+			vim.system({
+				"magick",
+				"-size",
+				("%dx%d"):format(canvas_w, canvas_h),
+				"xc:none",
+				"(",
+				master_png,
+				"-resize",
+				("%dx%d!"):format(display_w, display_h),
+				")",
+				"-geometry",
+				("%+d%+d"):format(x, y),
+				"-composite",
+				output,
+			}, { text = true }, function(result)
+				vim.schedule(function()
+					if not valid() or generation ~= state.generation then
+						vim.fn.delete(output)
+						return
+					end
+					if result.code ~= 0 then
+						set_message("ImageMagick failed: " .. vim.trim(result.stderr or "unknown error"))
+						set_winbar("render failed")
+						return
+					end
+					if state.placement then
+						state.placement:close()
+					end
+					set_message("")
+					state.placement = Snacks.image.placement.new(buf, output, {
+						inline = false,
+						width = cells_w,
+						height = cells_h,
+					})
+					set_winbar()
+				end)
+			end)
+		end
+
+		local function zoom(multiplier)
+			state.zoom = math.max(1, math.min(8, state.zoom * multiplier))
+			render()
+		end
+
+		local function pan(x, y)
+			state.pan_x = state.pan_x + x * (state.canvas_w or 1) * 0.2
+			state.pan_y = state.pan_y + y * (state.canvas_h or 1) * 0.2
+			render()
+		end
+
+		local function map(keys, callback, desc)
+			for _, key in ipairs(type(keys) == "table" and keys or { keys }) do
+				vim.keymap.set("n", key, callback, { buffer = buf, nowait = true, silent = true, desc = desc })
+			end
+		end
+
+		map({ "+", "=" }, function()
+			zoom(1.5)
+		end, "Zoom in")
+		map({ "-", "_" }, function()
+			zoom(1 / 1.5)
+		end, "Zoom out")
+		map({ "h", "<Left>" }, function()
+			pan(1, 0)
+		end, "Pan left")
+		map({ "l", "<Right>" }, function()
+			pan(-1, 0)
+		end, "Pan right")
+		map({ "k", "<Up>" }, function()
+			pan(0, 1)
+		end, "Pan up")
+		map({ "j", "<Down>" }, function()
+			pan(0, -1)
+		end, "Pan down")
+		map("0", function()
+			state.zoom, state.pan_x, state.pan_y = 1, 0, 0
+			render()
+		end, "Fit diagram")
+		map("q", "<cmd>tabclose<cr>", "Close diagram")
+		map("o", function()
+			if vim.fn.filereadable(master_svg) == 1 then
+				vim.ui.open(master_svg)
+				return
+			end
+			set_winbar("rendering vector")
+			vim.system({
+				"mmdc",
+				"-i",
+				src,
+				"-o",
+				master_svg,
+				"-b",
+				"transparent",
+				"-t",
+				theme,
+			}, { text = true }, function(result)
+				vim.schedule(function()
+					if result.code == 0 then
+						vim.ui.open(master_svg)
+						set_winbar()
+					elseif valid() then
+						vim.notify("Mermaid SVG render failed: " .. vim.trim(result.stderr or ""), vim.log.levels.ERROR)
+						set_winbar("vector failed")
+					end
+				end)
+			end)
+		end, "Open vector diagram")
+
+		local group = vim.api.nvim_create_augroup("paddy.mermaid.viewer." .. buf, { clear = true })
+		vim.api.nvim_create_autocmd("VimResized", {
+			group = group,
+			callback = function()
+				vim.defer_fn(render, 100)
+			end,
+		})
+		vim.api.nvim_create_autocmd("BufWipeout", {
+			group = group,
+			buffer = buf,
+			once = true,
+			callback = function()
+				for _, output in ipairs(state.outputs) do
+					vim.fn.delete(output)
+				end
+				vim.schedule(function()
+					pcall(vim.api.nvim_del_augroup_by_id, group)
+				end)
+			end,
+		})
+
+		set_message("Rendering high-resolution Mermaid diagram…")
+		set_winbar("rendering source")
+		if vim.fn.filereadable(master_png) == 1 then
+			render()
+			return
+		end
+		vim.system({
+			"mmdc",
+			"-i",
+			src,
+			"-o",
+			master_png,
+			"-b",
+			"transparent",
+			"-t",
+			theme,
+			"-s",
+			"8",
+		}, { text = true }, function(result)
+			vim.schedule(function()
+				if not valid() then
+					return
+				end
+				if result.code == 0 then
+					render()
+				else
+					set_message("Mermaid render failed: " .. vim.trim(result.stderr or "unknown error"))
+					set_winbar("render failed")
+				end
+			end)
+		end)
+	end)
+end
+
 require("lazy").setup({
 
 	-- Colorscheme (loads first)
@@ -459,10 +711,16 @@ require("lazy").setup({
 				},
 			})
 
-			-- LSP keymaps (Nvim 0.11 provides gd, K, grr, gra, grn, ]d, [d by default)
+			-- LSP keymaps (gd is Vim's local-declaration jump unless mapped explicitly)
 			vim.api.nvim_create_autocmd("LspAttach", {
 				callback = function(event)
 					local opts = { buffer = event.buf, remap = false }
+					vim.keymap.set("n", "gd", vim.lsp.buf.definition, vim.tbl_extend("force", opts, {
+						desc = "LSP: Go to definition",
+					}))
+					vim.keymap.set("n", "gr", vim.lsp.buf.references, vim.tbl_extend("force", opts, {
+						desc = "LSP: Go to references",
+					}))
 					vim.keymap.set("n", "go", vim.lsp.buf.document_symbol, opts)
 					vim.keymap.set("n", "<leader>f", vim.lsp.buf.format, opts)
 					vim.keymap.set("n", "<leader>i", function()
@@ -522,6 +780,16 @@ require("lazy").setup({
 			words = { enabled = true },
 			statuscolumn = { enabled = true },
 			gitbrowse = { enabled = true },
+			image = {
+				enabled = true,
+				doc = {
+					enabled = true,
+					inline = true,
+					max_width = 80,
+					max_height = 30,
+				},
+				convert = { notify = true },
+			},
 		},
 		keys = {
 			{
@@ -552,6 +820,11 @@ require("lazy").setup({
 					Snacks.terminal()
 				end,
 				desc = "Terminal",
+			},
+			{
+				"<leader>vM",
+				open_diagram_viewer,
+				desc = "View diagram full screen",
 			},
 		},
 	},
@@ -701,6 +974,7 @@ require("lazy").setup({
 			{ "<leader>ar", "<cmd>ClaudeCode --resume<cr>", desc = "Resume Claude" },
 			{ "<leader>aC", "<cmd>ClaudeCode --continue<cr>", desc = "Continue Claude" },
 			{ "<leader>ab", "<cmd>ClaudeCodeAdd %<cr>", desc = "Add current buffer" },
+			{ "<leader>as", "<cmd>ClaudeCodeAdd %<cr>", mode = "n", desc = "Send file to Claude" },
 			{ "<leader>as", "<cmd>ClaudeCodeSend<cr>", mode = "v", desc = "Send selection" },
 			{
 				"<leader>at",
@@ -722,6 +996,7 @@ require("lazy").setup({
 			{ "<leader>oi", "<cmd>CodexToggle<cr>", desc = "Toggle Codex" },
 			{ "<leader>oo", "<cmd>CodexOpen<cr>", desc = "Open Codex" },
 			{ "<leader>op", "<cmd>CodexSendPath<cr>", desc = "Send path to Codex" },
+			{ "<leader>os", "<cmd>CodexSendPath<cr>", mode = "n", desc = "Send file to Codex" },
 			{ "<leader>os", ":'<,'>CodexSendSelection<cr>", mode = "v", desc = "Send selection to Codex" },
 		},
 		opts = {
@@ -777,6 +1052,14 @@ require("lazy").setup({
 			vim.keymap.set({ "n", "x" }, "<leader>qa", function()
 				require("opencode").ask("@this: ")
 			end, { desc = "Ask OpenCode" })
+			vim.keymap.set("n", "<leader>qs", function()
+				local path = vim.fn.fnamemodify(vim.fn.expand("%:p"), ":.")
+				if path == "" then
+					vim.notify("No file path for current buffer", vim.log.levels.WARN, { title = "OpenCode" })
+					return
+				end
+				require("opencode").prompt("@" .. path .. " ")
+			end, { desc = "Send file to OpenCode" })
 			-- Operator captures the visual range before async server discovery
 			vim.keymap.set("x", "<leader>qs", function()
 				return require("opencode").operator("@this ")
@@ -1076,6 +1359,7 @@ require("lazy").setup({
 				{ "<leader>ar", desc = "Resume Claude" },
 				{ "<leader>aC", desc = "Continue Claude" },
 				{ "<leader>ab", desc = "Add Buffer" },
+				{ "<leader>as", desc = "Send File to Claude", mode = "n" },
 				{ "<leader>as", desc = "Send Selection", mode = "v" },
 				{ "<leader>at", desc = "Add From Tree" },
 				{ "<leader>aa", desc = "Accept Diff" },
@@ -1086,6 +1370,7 @@ require("lazy").setup({
 				{ "<leader>oi", desc = "Toggle Codex" },
 				{ "<leader>oo", desc = "Open Codex" },
 				{ "<leader>op", desc = "Send Path to Codex" },
+				{ "<leader>os", desc = "Send File to Codex", mode = "n" },
 				{ "<leader>os", desc = "Send Selection to Codex", mode = "v" },
 				{ "<leader>O", desc = "Outline" },
 
@@ -1093,6 +1378,7 @@ require("lazy").setup({
 				{ "<leader>q", group = "OpenCode" },
 				{ "<leader>qi", desc = "Toggle OpenCode" },
 				{ "<leader>qa", desc = "Ask OpenCode", mode = { "n", "x" } },
+				{ "<leader>qs", desc = "Send File to OpenCode", mode = "n" },
 				{ "<leader>qs", desc = "Send Selection to OpenCode", mode = "x" },
 				{ "<leader>qS", desc = "Select OpenCode", mode = { "n", "x" } },
 				{ "<leader>qb", desc = "Add Buffer to OpenCode" },
@@ -1137,8 +1423,9 @@ require("lazy").setup({
 				{ "<leader>vl", desc = "LSP Restart" },
 				{ "<leader>vr", desc = "Rename" },
 				{ "<leader>vt", desc = "Generate Go Test" },
+				{ "<leader>vm", desc = "Toggle Markdown Rendering" },
 				{ "<leader>vp", desc = "Markdown Preview" },
-				{ "<leader>vM", desc = "Show Diagram" },
+				{ "<leader>vM", desc = "View Diagram Full Screen" },
 				{ "<leader>v/", desc = "Diff Split" },
 				{ "<leader>vj", group = "JSON" },
 				{ "<leader>vjf", desc = "Format", mode = { "n", "v" } },
@@ -1160,6 +1447,21 @@ require("lazy").setup({
 
 	-- OSCYank (clipboard over SSH)
 	{ "ojroques/vim-oscyank" },
+
+	-- Render Markdown structure in the buffer; Snacks renders images and Mermaid diagrams.
+	{
+		"MeanderingProgrammer/render-markdown.nvim",
+		ft = { "markdown" },
+		dependencies = {
+			"nvim-treesitter/nvim-treesitter",
+			"nvim-tree/nvim-web-devicons",
+		},
+		opts = {},
+		keys = {
+			{ "<leader>vm", "<cmd>RenderMarkdown buf_toggle<cr>", desc = "Toggle Markdown rendering" },
+		},
+	},
+
 	-- install with yarn or npm
 	{
 		"iamcco/markdown-preview.nvim",
