@@ -390,8 +390,39 @@ require("lazy").setup({
 				"vimdoc",
 				"yaml",
 				"bash",
+				"starlark",
 			}
-			require("nvim-treesitter").install(ensure_installed)
+
+			-- The main branch compiles parsers with the tree-sitter CLI. Run after
+			-- startup so Mason's bin dir is on PATH; fetch the CLI via Mason if
+			-- it is missing, then install.
+			local function install_parsers()
+				require("nvim-treesitter").install(ensure_installed)
+			end
+			vim.schedule(function()
+				if vim.fn.executable("tree-sitter") == 1 then
+					return install_parsers()
+				end
+				local registry = require("mason-registry")
+				registry.refresh(vim.schedule_wrap(function()
+					local ok, pkg = pcall(registry.get_package, "tree-sitter-cli")
+					if not ok or pkg:is_installing() then
+						return
+					end
+					if pkg:is_installed() then
+						return install_parsers()
+					end
+					vim.notify("Installing tree-sitter-cli via Mason for treesitter parsers")
+					pkg:install(
+						{},
+						vim.schedule_wrap(function(success)
+							if success then
+								install_parsers()
+							end
+						end)
+					)
+				end))
+			end)
 
 			local filetypes = {}
 			for _, lang in ipairs(ensure_installed) do
@@ -663,6 +694,14 @@ require("lazy").setup({
 				cmd = { "gopls", "-remote=auto" },
 				settings = {
 					gopls = {
+						-- -remote=auto shares one gopls daemon across Neovim instances,
+						-- and only `go env` variables reach it from each instance's
+						-- environment. Pass this instance's packages driver ("off" =
+						-- plain `go list`) so every repo uses its own.
+						env = { GOPACKAGESDRIVER = vim.env.GOPACKAGESDRIVER or "off" },
+						-- Bazel convenience symlinks. Bazel also creates
+						-- bazel-<checkout dir name>; only `**` is a wildcard here,
+						-- so list those per machine in lua/paddy/local.lua.
 						directoryFilters = {
 							"-bazel-bin",
 							"-bazel-out",
@@ -671,6 +710,12 @@ require("lazy").setup({
 						},
 					},
 				},
+			})
+
+			-- starlark-rust: lspconfig's default filetypes ("star") don't match
+			-- Neovim's "starlark" filetype for *.star files.
+			vim.lsp.config("starlark_rust", {
+				filetypes = { "starlark", "bzl" },
 			})
 
 			vim.lsp.config("pyright", {
@@ -697,6 +742,11 @@ require("lazy").setup({
 				"clangd",
 				"sqlls",
 			})
+			-- starlark-rust is a cargo build in Mason, so enable it only where its
+			-- binary exists.
+			if vim.fn.executable("starlark") == 1 then
+				vim.lsp.enable("starlark_rust")
+			end
 
 			-- Diagnostics
 			vim.diagnostic.config({
@@ -711,13 +761,72 @@ require("lazy").setup({
 				},
 			})
 
+			-- Starlark gd: some monorepos use `x = include("path")` instead of
+			-- load(), which starlark-rust can't follow. Resolve include paths and
+			-- `x.member` ourselves; otherwise use the LSP, or Vim's gd without one.
+			local include_pat = [[include%(%s*["']([^"']+)["']%s*%)]]
+			local function starlark_definition()
+				local buf = vim.api.nvim_get_current_buf()
+				local line = vim.api.nvim_get_current_line()
+				local root = vim.fs.root(buf, { ".git" }) or vim.fn.getcwd()
+				local function resolve(path)
+					if path:match("^%.%.?/") then
+						return vim.fs.normalize(vim.fn.expand("%:p:h") .. "/" .. path)
+					end
+					return root .. "/" .. path
+				end
+
+				local inc = line:match(include_pat)
+				local word = vim.fn.expand("<cword>")
+				local s = vim.api.nvim_win_get_cursor(0)[2] + 1
+				while s > 1 and line:sub(s - 1, s - 1):match("[%w_]") do
+					s = s - 1
+				end
+				local module = line:sub(1, s - 1):match("([%w_]+)%.$")
+				if module then
+					for _, l in ipairs(vim.api.nvim_buf_get_lines(buf, 0, -1, false)) do
+						inc = l:match("^" .. module .. "%s*=%s*" .. include_pat) or inc
+					end
+				end
+				if not inc or not vim.uv.fs_stat(resolve(inc)) then
+					if #vim.lsp.get_clients({ bufnr = buf, method = "textDocument/definition" }) > 0 then
+						return vim.lsp.buf.definition()
+					end
+					return vim.cmd.normal({ "gd", bang = true })
+				end
+
+				vim.cmd.normal({ "m'", bang = true })
+				vim.cmd.edit(vim.fn.fnameescape(resolve(inc)))
+				if module then
+					vim.api.nvim_win_set_cursor(0, { 1, 0 })
+					vim.fn.search("\\v^(def\\s+" .. word .. ">|" .. word .. "\\s*\\=)", "cW")
+				end
+			end
+			vim.api.nvim_create_autocmd("FileType", {
+				group = vim.api.nvim_create_augroup("paddy.starlark", { clear = true }),
+				pattern = "starlark",
+				callback = function(args)
+					vim.keymap.set("n", "gd", starlark_definition, {
+						buffer = args.buf,
+						desc = "Go to definition (follows include())",
+					})
+				end,
+			})
+
 			-- LSP keymaps (gd is Vim's local-declaration jump unless mapped explicitly)
 			vim.api.nvim_create_autocmd("LspAttach", {
 				callback = function(event)
 					local opts = { buffer = event.buf, remap = false }
-					vim.keymap.set("n", "gd", vim.lsp.buf.definition, vim.tbl_extend("force", opts, {
-						desc = "LSP: Go to definition",
-					}))
+					if vim.bo[event.buf].filetype ~= "starlark" then
+						vim.keymap.set(
+							"n",
+							"gd",
+							vim.lsp.buf.definition,
+							vim.tbl_extend("force", opts, {
+								desc = "LSP: Go to definition",
+							})
+						)
+					end
 					vim.keymap.set("n", "gr", vim.lsp.buf.references, vim.tbl_extend("force", opts, {
 						desc = "LSP: Go to references",
 					}))
@@ -1308,6 +1417,7 @@ require("lazy").setup({
 				{ "<leader>d", group = "Document" },
 				{ "<leader>dc", desc = "Classes" },
 				{ "<leader>dd", desc = "Diagnostics" },
+				{ "<leader>de", desc = "Execute file" },
 				{ "<leader>dm", desc = "Methods" },
 				{ "<leader>do", desc = "Symbols" },
 				{ "<leader>ds", desc = "Search" },
