@@ -48,8 +48,11 @@ git clone --depth 1 https://github.com/wbthomason/packer.nvim\
 2. Set `vim.g.python3_host_prog = '/opt/miniconda/envs/py369/bin/python'` in set.lua
 
 ### Treesitter
-`nvim-treesitter` is pinned to `main`, which needs the `tree-sitter` CLI on `PATH`:
+`nvim-treesitter` is pinned to `main`, which compiles parsers with the `tree-sitter` CLI. If it isn't on `PATH`, the config installs `tree-sitter-cli` via Mason on first start and then builds the parsers. To use your own CLI instead:
 ```
 npm install -g tree-sitter-cli
 ```
 Then run `:TSUpdate` in nvim and restart.
+
+### Starlark
+Highlighting and the include-aware `gd` work out of the box. For the LSP, run `:MasonInstall starlark-rust` (Mason builds it with `cargo`, so a Rust toolchain is needed).

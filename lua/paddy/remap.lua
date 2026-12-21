@@ -72,32 +72,33 @@ local function relative_current_file_path()
 	return vim.fn.fnamemodify(vim.fn.expand("%:p"), ":.")
 end
 
+-- also OSC52-yank so paths reach the local clipboard over SSH
+local function yank_to_all(text)
+	vim.fn.setreg('"', text)
+	vim.fn.setreg("+", text)
+	vim.fn.OSCYank(text)
+end
+
 vim.keymap.set("n", "<leader>C", function()
 	local path = vim.fn.expand("%:p")
-	vim.fn.setreg('"', path)
-	vim.fn.setreg("+", path)
+	yank_to_all(path)
 	vim.notify(path, vim.log.levels.INFO, { title = "Copied absolute path" })
 end)
 vim.keymap.set("v", "<leader>C", function()
-	local path = vim.fn.expand("%:p")
-	local path_with_range = path_with_visual_range(path)
-	vim.fn.setreg('"', path_with_range)
-	vim.fn.setreg("+", path_with_range)
-	vim.notify(path_with_range, vim.log.levels.INFO, { title = "Copied absolute path with range" })
+	local path = path_with_visual_range(vim.fn.expand("%:p"))
+	yank_to_all(path)
+	vim.notify(path, vim.log.levels.INFO, { title = "Copied absolute path with range" })
 end)
 -- copy relative file path
 vim.keymap.set("n", "<leader>c", function()
 	local path = relative_current_file_path()
-	vim.fn.setreg('"', path)
-	vim.fn.setreg("+", path)
+	yank_to_all(path)
 	vim.notify(path, vim.log.levels.INFO, { title = "Copied relative path" })
 end)
 vim.keymap.set("v", "<leader>c", function()
-	local path = relative_current_file_path()
-	local path_with_range = path_with_visual_range(path)
-	vim.fn.setreg('"', path_with_range)
-	vim.fn.setreg("+", path_with_range)
-	vim.notify(path_with_range, vim.log.levels.INFO, { title = "Copied relative path with range" })
+	local path = path_with_visual_range(relative_current_file_path())
+	yank_to_all(path)
+	vim.notify(path, vim.log.levels.INFO, { title = "Copied relative path with range" })
 end)
 
 -- open current folder
@@ -129,6 +130,9 @@ vim.keymap.set("n", "<leader>v/", ":vert diffsplit ")
 
 -- zenmode
 vim.keymap.set("n", "<leader>z", "<cmd>ZenMode<CR>")
+
+-- execute file (full path, so it works outside cwd and with spaces)
+vim.keymap.set("n", "<leader>de", "<cmd>!%:p:S<CR>", { desc = "Execute file" })
 
 -- query replace command for mes
 vim.keymap.set(

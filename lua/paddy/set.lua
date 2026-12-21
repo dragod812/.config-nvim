@@ -54,3 +54,9 @@ vim.opt.listchars = {
 }
 
 vim.env.PATH = vim.env.VIM_PATH or vim.env.PATH
+
+-- Fallback for editor tools (goimports, staticcheck) when direnv has not loaded.
+local go_repos_bin = vim.env.HOME .. "/go-repos/bin"
+if vim.uv.fs_stat(go_repos_bin) and not vim.env.PATH:find(go_repos_bin, 1, true) then
+	vim.env.PATH = go_repos_bin .. ":" .. vim.env.PATH
+end
